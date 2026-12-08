@@ -78,6 +78,19 @@ announcement on the **Announce** tab.
 (`mkcert` or an internal CA gives you a certificate phones trust without the warning;
 replace `cert.pem` and `key.pem` and restart.)
 
+**6. Turn on sign-in (recommended).** Pawblic Address can use the same accounts as
+321Theater and the family's other apps. On its first start the app writes
+`~/Pawblic-Address/.env` (mode 600) with the sign-in keys, blank. Fill in the database and
+restart:
+
+```bash
+nano ~/Pawblic-Address/.env       # DATABASE_URL=postgresql://user:password@db-host:5432/family
+sudo systemctl restart pawblic-address
+```
+
+Until `DATABASE_URL` is filled in there's no login (as before 0.9.0), and the log says so
+at every start. See [Sign-in](#sign-in).
+
 ### Managing the service
 
 | To | Run |
@@ -97,12 +110,21 @@ waiting are dropped (`announce_stop reason=shutdown`); they're kept in memory on
 ```bash
 cd ~/Pawblic-Address
 git pull
-./deploy/install-service.sh
+sudo systemctl restart pawblic-address
 ```
 
-Re-running the install script updates the Python packages and the service file, then restarts
-the service. Your `settings.json` and certificate are kept. Phones that still have the page
-open show **Server updated… Reload**.
+That's all an update needs. On start the app itself:
+- adds any new keys to `.env` (only the missing ones, with a comment each; it never changes a
+  value that's there, and logs `env_keys_added`);
+- if sign-in is configured and a Python package it needs isn't installed yet (psycopg2,
+  after updating from 0.8 or earlier), installs `requirements.txt` into its `.venv` once
+  (`pip`, at most 3 minutes, logged as `pip_install`). If that fails, sign-in can't be
+  checked, so every request is refused (503) until it's fixed:
+  `~/Pawblic-Address/.venv/bin/pip install -r requirements.txt`, then restart.
+
+Your `settings.json`, `.env` and certificate are kept. Phones that still have the page
+open show **Server updated… Reload**. Re-running `./deploy/install-service.sh` is still safe
+(it also updates the service file), but isn't needed.
 
 ### Uninstalling
 
@@ -198,14 +220,47 @@ the indicator says so and offers **Reload**.
 
 Settings (the Q-SYS destination and the syslog server) are set on the page and stored in
 `~/Pawblic-Address/settings.json`. The service's own log goes to the journal
-(`journalctl -u pawblic-address`). Environment variables, set in the service file or before
-`python app.py`:
+(`journalctl -u pawblic-address`). Per-machine settings go in `~/Pawblic-Address/.env`
+(`KEY=value` lines; the app adds new keys there itself on start). Variables set in the
+service file or before `python app.py` win over `.env`:
 
 | Variable        | Default        | Purpose                        |
 |-----------------|----------------|--------------------------------|
 | `PORT`          | `7100`         | HTTPS port for the web page (`http://` on it redirects) |
 | `FFMPEG_BIN`    | `ffmpeg`       | Path to the ffmpeg binary      |
 | `SETTINGS_FILE` | `settings.json`| Where settings are stored      |
+| `ENV_FILE`      | `.env`         | Where the per-machine settings are |
+| `DATABASE_URL`  | empty          | Sign-in: the family database, `postgresql://user:password@host:5432/db`. Empty: no login |
+| `AUTH_DB_SCHEMA`| `shared`       | Sign-in: the schema with `users` and `app_sessions`. Empty: no login |
+| `SESSION_COOKIE_SECURE` | off    | `1`: the session cookie is HTTPS-only |
+| `SESSION_COOKIE_DOMAIN` | none   | Share the session cookie across hosts under this domain |
+
+### Sign-in
+
+With `DATABASE_URL` and `AUTH_DB_SCHEMA` set, the page asks people to sign in with their
+family account (the same one as 321Theater, QSYSRadio and the other apps). Signing in to
+any of them signs you in to all of them on the same host, and **Sign out** (top of the page)
+signs you out of all of them.
+
+| Account | Can |
+|---------|-----|
+| `is_app_user`, `is_app_admin` or role `admin` | sign in, see the page, announcements and the link |
+| ...and not `is_readonly` | record and play announcements, stop them, go live |
+| `is_app_admin` or role `admin` | the **Settings** tab and **Send syslog test** |
+
+Anyone else is told their account has no access (they stay signed in to the other apps);
+an account that must change its password is sent to 321Theater first. Permissions are
+re-read from the database every 5 minutes.
+
+- Users are only read (`SELECT` on `<schema>.users`); sessions are rows in
+  `<schema>.app_sessions` (`SELECT, INSERT, UPDATE, DELETE`). Pawblic Address never creates
+  or changes tables. If they're missing or not granted, sign-in answers 503 and the log
+  (`auth_unavailable`) names the `GRANT` that's needed.
+- If the database can't be reached, the page and its API are refused (503) rather than
+  opened to everyone. `/api/health` stays open.
+- The phone's audio and latency WebSockets are checked when they connect, before anything
+  else happens.
+- 15 sign-in attempts a minute per address, then a wait.
 
 ## Q-SYS side
 
@@ -288,7 +343,7 @@ the always-on ffmpeg to the Core.
 
 | Event | Severity | When | Fields |
 |-------|----------|------|--------|
-| `page_start` | info | Someone goes live | `client`, `codec`, `dest`, `sample_rate`, `ffmpeg_pid` (the stream's), `ua` |
+| `page_start` | info | Someone goes live | `client`, `user`, `codec`, `dest`, `sample_rate`, `ffmpeg_pid` (the stream's), `ua` |
 | `page_stop` | info | A page ends, however it ends | `client`, `reason`, `duration_s` (total page time), `audio_s` (audio that reached the server), `dropped_s` (dropped because it arrived too late to play), `gap_s` (silence played because audio hadn't arrived) |
 | `page_busy` | warning | Someone tried to go live while another phone was live, or while an announcement was playing | `client`, `live_client` (`announcement` for the latter) |
 | `page_rejected` | warning | Refused: another site, a bad or missing start message, an out-of-date page, or no destination saved | `client`, `reason`, `origin` |
@@ -300,12 +355,24 @@ the always-on ffmpeg to the Core.
 | `stream_start` | info | ffmpeg started: at boot, after a settings change, or after a failure | `codec`, `dest`, `ffmpeg_pid` |
 | `stream_stop` | info | ffmpeg stopped | `reason` (`settings`, `shutdown`, `error`), `ffmpeg_exit`, `uptime_s` |
 | `stream_error` | error | ffmpeg failed or hung; it's restarted after `retry_in_s` (1 s, doubling up to 30 s) | `error`, `retry_in_s` |
-| `settings_changed` | info | Settings saved with changes | `client`, then each changed setting as `"old -> new"` |
+| `settings_changed` | info | Settings saved with changes | `client`, `user`, then each changed setting as `"old -> new"` |
 | `settings_rejected` | warning | Invalid settings, or a save from another site | `client`, `error`, `origin` |
-| `console_open` | info | Someone opened the page | `client` |
+| `console_open` | info | Someone opened the page | `client`, `user` |
 | `relay_reaped` | error | The watchdog stopped an ffmpeg nobody had fed for 5 s (shouldn't happen; the stream restarts it) | `pid`, `idle_s`, `dest` |
-| `syslog_test` | info | **Send syslog test** | `client`, `version` |
+| `syslog_test` | info | **Send syslog test** | `client`, `user`, `version` |
 | `service_start` / `service_stop` | info | Server starts / stops | `version`, `port`, `https`, `pid` / `version`, `uptime_s` |
+| `env_keys_added` | info | At start, new keys were added to `.env` | `path`, `keys` (comma-separated) |
+| `pip_install` | info / error | At start, sign-in needed a Python package that wasn't installed, so `requirements.txt` was installed | `result` (`ok`, `failed`, `timeout`), `exit`, `error` |
+| `login` | info | Someone signed in | `user`, `client` |
+| `login_failed` | warning | Wrong username or password (the same for an unknown user), or a sign-in posted from another site | `user` (as typed), `client`, `reason`, `origin` |
+| `login_refused` | warning | Right password, but the account may not use Pawblic Address | `user`, `client`, `reason` (`no access`, `must change password`) |
+| `login_rate_limited` | warning | More than 15 sign-in attempts in a minute from one address | `user`, `client` |
+| `logout` | info | Someone tapped **Sign out** | `user`, `client` |
+| `auth_refused` | warning | A request was refused by sign-in: not signed in (API calls only; the page just goes to the sign-in page), no access, read-only, or not an admin | `client`, `user`, `path`, `reason` (`sign in required`, `no access`, `must change password`, `read-only`, `admins only`) |
+| `ws_refused` | warning | The same, for the audio or latency WebSocket (refused at the handshake) | `client`, `user`, `path`, `reason` (as above, or `sign-in unavailable`) |
+| `auth_unavailable` | error | Sign-in can't be checked, so requests get 503: the database can't be reached, the shared tables are missing or not granted (with the `GRANT`), or the settings in `.env` are invalid. Always at start, then at most once a minute per reason | `reason`, `where` (`startup`, `request`, or a path), `client` |
+
+Passwords never appear in any event or log line.
 
 `page_stop` reasons: `stopped` (Mute or Release tapped), `left` (page hidden, tab closed or
 navigated away), `disconnected` (connection dropped), `timeout` (no audio for 5 s, e.g. the
@@ -353,13 +420,19 @@ What's in place:
 - Request bodies are capped at 16 KB (recordings at 2 minutes, 11.5 MB) and WebSocket
   messages at 64 KB. At most 5 recordings wait to play, so they can't fill the server's memory.
 - Strict Content-Security-Policy, no framing, `nosniff`, no referrer.
+- With sign-in on: the family's shared sessions (an opaque id in an HttpOnly, SameSite=Lax
+  cookie; never a session id the browser made up), permissions re-checked against the
+  database every 5 minutes, sign-ins rate-limited and refused from other sites, and
+  everything refused (503) if the database can't be reached. `.env` holds the database
+  password and is kept at mode 600.
 - Values in log lines are sanitised, so nothing a client sends can forge extra log lines.
 
 What isn't yet, so plan around it:
 
-- **There is no login.** Anyone who can reach the page can play announcements, go live and change the settings,
-  including where audio and syslog go. Keep the server on a network only staff can reach
-  (a VLAN or firewall rule), until a password is added.
+- **Sign-in is off until `DATABASE_URL` is set** (see [Sign-in](#sign-in)). Without it,
+  anyone who can reach the page can play announcements, go live and change the settings,
+  including where audio and syslog go. Even with it, keep the server on a network only
+  staff can reach (a VLAN or firewall rule).
 - Flask's built-in server starts a thread per connection, without a limit. That's fine on a
   staff network but shouldn't face the internet.
 - A self-signed certificate teaches people to click through warnings. `mkcert` or an
@@ -385,13 +458,20 @@ What isn't yet, so plan around it:
 - **"Another phone is live"** — one phone talks at a time. Go live again once they mute. A phone that silently dropped off frees the line after 5 s.
 - **Choppy audio, or `gap_s`/`dropped_s` in `page_stop`** — the phone's link is losing or delaying packets. Watch the round trip next to the dot from the same spot; move closer to the access point, or off the VPN.
 - **More delay than expected** — check the Core's receiver Buffer is at its minimum, use PCM, and check the round trip on the page. `python tests/latency.py` shows the server's share.
+- **The log says "sign-in is OFF"** — set `DATABASE_URL` in `~/Pawblic-Address/.env` and restart.
+- **"Sign-in is not available" (503)** — `journalctl -u pawblic-address -e`: look for `auth_unavailable`. It names the missing `GRANT`, an unreachable database, or a bad `.env` value.
+- **"Your account does not have access to Pawblic Address"** — an administrator turns on **app user** for the account in 321Theater.
+- **Record and Go live are greyed out, "view only"** — the account is read-only in 321Theater.
+- **No Settings tab** — only administrators see it.
 - **"Muted after N minutes live"** — the **Max talk** limit (Settings → Safety). Go live again, or raise it.
 
 ## Tests
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                      # unit and integration tests, about 30 s (Linux, needs ffmpeg for one test)
+pytest                      # unit and integration tests, about 50 s (Linux, needs ffmpeg for one test)
+                            # tests/test_auth.py also runs against PostgreSQL if it can reach
+                            # PA_TEST_DATABASE_URL (default postgresql://app:app@localhost:5432/family)
 python tests/soak.py        # soak and leak test against the real server and ffmpeg, about 4 min
 python tests/latency.py     # the server's delay, before and after a simulated Wi-Fi stall, 10 s
 ```
@@ -404,13 +484,16 @@ outlive it.
 ## Layout
 
 ```
-app.py                          Flask routes, announcement uploads, the phone WebSocket (talk floor, talk limit), link latency, security
+app.py                          Flask routes, announcement uploads, the phone WebSocket (talk floor, talk limit), link latency, security, sign-in routes
+auth.py                         family sign-in: shared sessions in PostgreSQL, permissions, rate limit, startup check
+envfile.py                      .env: read it, and add new keys to it on start
 stream.py                       the always-on stream: clock-driven feeder, jitter buffer, announcement queue, ffmpeg restarts
 relay.py                        the ffmpeg process (command, writer queue, stop, watchdog)
 events.py                       event logging and syslog (RFC 5424 over UDP)
 settings.py                     settings.json load/save/validate
 version.py                      the version number (bump it with every change)
 templates/index.html            the page
+templates/login.html            the sign-in page (and the no-access / unavailable page)
 static/app.js                   mic, record/listen/send, WebSocket, mute/hold-to-talk, meter, sidetone, link latency, tabs, settings
 static/pcm-worklet.js           AudioWorklet: Float32 → 48 kHz Int16 PCM chunks while recording or live, and the level
 static/logo.svg                 logo (also the favicon)
@@ -427,6 +510,5 @@ CLAUDE.md                       project rules
 - Trim the silence (and the tap) at the start and end of a recording, and level it
 - Saved announcements to replay later
 - Several saved destinations
-- Password on the page (see Security)
 - Dockerfile
 - Opus over RTP if the Core gains support for it

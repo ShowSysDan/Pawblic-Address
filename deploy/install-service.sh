@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Install, or update, Pawblic Address as a systemd service that runs as you, from this
 # folder. Run it as the user who owns the app (not root, not with sudo); it asks for sudo
-# only to install and start the service. Safe to run again: it keeps settings.json and
-# the certificate, and restarts the service.
+# only to install and start the service. Safe to run again: it keeps settings.json, .env
+# and the certificate, and restarts the service. Updates don't need it: git pull and a
+# restart are enough (the app adds new .env keys and missing packages itself on start).
 #
 #   ./deploy/install-service.sh              web page on port 7100
 #   PORT=8443 ./deploy/install-service.sh    another port
@@ -66,6 +67,10 @@ PY
     printf '\nPawblic Address v%s is running and starts at boot.\n' "$version"
     printf '  On a phone, open:  https://%s:%s\n' "${ip:-<this-server-ip>}" "$PORT"
     printf '  Logs:              journalctl -u %s -f\n' "$SERVICE"
+    if ! grep -Eq '^[[:space:]]*DATABASE_URL[[:space:]]*=[[:space:]]*[^[:space:]]' "$APP_DIR/.env" 2>/dev/null; then
+      printf '  Sign-in is off:    set DATABASE_URL in %s/.env, then\n' "$APP_DIR"
+      printf '                     sudo systemctl restart %s\n' "$SERVICE"
+    fi
     if command -v ufw >/dev/null && sudo -n ufw status 2>/dev/null | grep -q "Status: active"; then
       printf '  Firewall is on:    sudo ufw allow %s/tcp\n' "$PORT"
     fi

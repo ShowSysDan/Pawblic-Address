@@ -27,6 +27,11 @@ const MIN_RECORD_S = 0.3;      // stream.MIN_ANNOUNCE_S
 const ANNOUNCE_POLL_MS = 500;  // while a sent announcement waits or plays
 
 const VERSION = document.documentElement.dataset.version;
+// Sign-in (when the server has it on): what this account may do. The server checks too.
+const AUTH_ON = document.documentElement.dataset.auth === "1";
+const CAN_OPERATE = document.documentElement.dataset.operate !== "0";
+const IS_ADMIN = document.documentElement.dataset.admin !== "0";
+const READ_ONLY_TEXT = "Your account is view only: you can see what's happening, but not page.";
 const WS_BASE = (location.protocol === "https:" ? "wss://" : "ws://") + location.host;
 
 const $ = (id) => document.getElementById(id);
@@ -36,6 +41,41 @@ const releaseBtn = $("releaseBtn");
 const sidetoneBox = $("sidetone");
 const holdBox = $("holdToTalk");
 const meters = [...document.querySelectorAll(".meter")];
+
+// ---- Sign-in ----------------------------------------------------------------------
+
+let signingIn = false;
+
+function signIn() {
+  if (signingIn) return;
+  signingIn = true;
+  location.href = "/login?next=" + encodeURIComponent(location.pathname);
+}
+
+// fetch, but a 401 (signed out, or the session ran out) goes to the sign-in page.
+async function authFetch(url, opts) {
+  const res = await fetch(url, opts);
+  if (res.status === 401 && AUTH_ON) {
+    signIn();
+    throw new Error("Your sign-in has run out. Signing in again…");
+  }
+  return res;
+}
+
+// After a WebSocket is refused (the server can't say why over it): still signed in, and
+// allowed? Resolves to an error message, or null when all is well.
+async function checkSignedIn() {
+  if (!AUTH_ON) return null;
+  try {
+    const res = await authFetch("/api/me", { cache: "no-store" });
+    if (res.ok) return null;
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    return data.error || `Server error (${res.status})`;
+  } catch (err) {
+    return err.message;
+  }
+}
 
 let ctx, stream, source, worklet, silent, sidetone, ws, wakeLock, pingTimer;
 let micOpening = null; // the promise while the mic is being opened
@@ -226,6 +266,9 @@ async function startRecording() {
   stopPreview();
   recBtn.disabled = true;
   setAnnStatus("Opening the microphone…");
+  // Not awaited: the mic has to open straight from the tap (iOS). A sign-in that ran out
+  // goes to the sign-in page now, before there's a recording to lose.
+  checkSignedIn().then((problem) => { if (problem && recording) stopRecording(); if (problem) setAnnStatus(problem, "error"); });
   try {
     await openMic();
   } catch (err) {
@@ -298,7 +341,7 @@ playBtn.addEventListener("click", async () => {
   playBtn.disabled = true;
   setAnnStatus("Sending…");
   try {
-    const res = await fetch("/api/announce", {
+    const res = await authFetch("/api/announce", {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
       body: new Blob(take, { type: "application/octet-stream" }),
@@ -327,8 +370,8 @@ async function followAnnouncement() {
   clearTimeout(annTimer);
   if (sentId === null) return;
   try {
-    const st = await (await fetch("/api/announce", { cache: "no-store" })).json();
-    stopAnnBtn.hidden = !st.playing && !st.queued.length;
+    const st = await (await authFetch("/api/announce", { cache: "no-store" })).json();
+    stopAnnBtn.hidden = !CAN_OPERATE || (!st.playing && !st.queued.length);
     if (st.playing?.id === sentId) {
       setAnnStatus(`Playing on the PA: ${clock(st.playing.played_s)} of ${clock(st.playing.audio_s)}`, "live");
     } else if (st.queued.includes(sentId)) {
@@ -404,7 +447,7 @@ async function connect() {
   ws.binaryType = "arraybuffer";
   await new Promise((resolve, reject) => {
     ws.onopen = resolve;
-    ws.onerror = () => reject(new Error("Could not reach the server"));
+    ws.onerror = async () => reject(new Error((await checkSignedIn()) || "Could not reach the server"));
   });
   ws.send(JSON.stringify({ type: "hello", sampleRate: RATE }));
   await new Promise((resolve, reject) => {
@@ -553,7 +596,9 @@ function note(text, kind = "") {
 async function loadSettings() {
   settingsLoading = true;
   try {
-    const cfg = await (await fetch("/api/settings")).json();
+    const res = await authFetch("/api/settings");
+    if (!res.ok) throw new Error(`Server error (${res.status})`);
+    const cfg = await res.json();
     fields.forEach((f) => { $(f).value = cfg[f]; });
     syncCodecRow();
     settingsLoaded = true;
@@ -564,7 +609,7 @@ async function loadSettings() {
 
 // POST JSON; resolves to the parsed reply, throws with the server's message on failure.
 async function postJSON(url, body) {
-  const res = await fetch(url, {
+  const res = await authFetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body ?? {}),
@@ -633,7 +678,7 @@ async function checkHealth() {
     if (!res.ok) throw new Error(res.status);
     const h = await res.json();
     failures = 0;
-    if (sentId === null) stopAnnBtn.hidden = !h.announcements;
+    if (sentId === null) stopAnnBtn.hidden = !CAN_OPERATE || !h.announcements;
     if (h.version !== VERSION) {
       setConn("stale", `Server updated to v${h.version}. Reload this page.`);
     } else if (h.stream === "off") {
@@ -643,7 +688,7 @@ async function checkHealth() {
     } else {
       setConn("ok", "Streaming to the Core");
     }
-    if (!settingsLoaded && !settingsLoading) {
+    if (IS_ADMIN && !settingsLoaded && !settingsLoading) {
       // The page opened while the server was down: fill the form now it's back.
       loadSettings()
         .then(() => { if (statusEl.textContent === SETTINGS_ERROR) setStatus("Ready"); })
@@ -699,7 +744,8 @@ function openLink() {
   clearTimeout(linkRetry);
   if (document.hidden || link) return;
   link = new WebSocket(WS_BASE + "/ws/ping");
-  link.onopen = () => { linkPing(); linkTimer = setInterval(linkPing, PING_EVERY_MS); };
+  let opened = false;
+  link.onopen = () => { opened = true; linkPing(); linkTimer = setInterval(linkPing, PING_EVERY_MS); };
   link.onmessage = (e) => {
     let m = {};
     try { m = JSON.parse(e.data); } catch (_) {}
@@ -708,6 +754,7 @@ function openLink() {
   link.onclose = () => {
     clearInterval(linkTimer);
     link = null;
+    if (!opened) checkSignedIn();  // refused at the handshake: signed out goes to sign-in
     outstanding.clear();
     if (!document.hidden) linkRetry = setTimeout(openLink, PING_EVERY_MS);
   };
@@ -733,7 +780,7 @@ reloadBtn.addEventListener("click", () => {
 // let it go, and the next tap reconnects.
 document.addEventListener("visibilitychange", () => {
   clearTimeout(healthTimer);
-  if (!document.hidden) { openLink(); return checkHealth(); }
+  if (!document.hidden) { checkSignedIn(); openLink(); return checkHealth(); }
   closeLink();
   stopPreview();
   if (recording) stopRecording("Recording stopped when the page was hidden. Listen to check it.");
@@ -748,13 +795,19 @@ if (!navigator.mediaDevices?.getUserMedia) {
   setAnnStatus("This page needs HTTPS to use the microphone.", "error");
   liveBtn.disabled = recBtn.disabled = true;
 }
-loadSettings().catch(() => setStatus(SETTINGS_ERROR, "error"));
+if (!CAN_OPERATE) {
+  setStatus(READ_ONLY_TEXT);
+  setAnnStatus(READ_ONLY_TEXT);
+  liveBtn.disabled = recBtn.disabled = true;
+  holdBox.disabled = sidetoneBox.disabled = true;
+}
+if (IS_ADMIN) loadSettings().catch(() => setStatus(SETTINGS_ERROR, "error"));
 checkHealth();
 openLink();
 
 // ---- Tabs -----------------------------------------------------------------
 
-const tabs = [...document.querySelectorAll('[role="tab"]')];
+const tabs = [...document.querySelectorAll('[role="tab"]')].filter((t) => !t.hidden);
 
 function showTab(tab) {
   // Leaving a tab stops what it was doing with the mic.

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-version="{{ version }}">
+<html lang="en" data-version="{{ version }}" data-auth="{{ 1 if auth_on else 0 }}" data-operate="{{ 1 if can_operate else 0 }}" data-admin="{{ 1 if is_admin else 0 }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -268,6 +268,31 @@
   #saveNote.fade { opacity: 0; }
   #saveNote[data-kind="error"] { color: var(--error-text); }
   .hint { margin: 18px 0 0; color: var(--muted); font-size: 14px; }
+  /* Signed in as ... · Sign out (only with sign-in on). */
+  .who {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    margin-top: 14px;
+    font-size: 14px;
+    color: var(--muted);
+  }
+  .who strong { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+  .who a {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    min-height: 36px;
+    padding: 0 12px;
+    border: 1px solid var(--brand);
+    border-radius: 8px;
+    color: var(--brand);
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .who a:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .tabs button[hidden] { display: none; }
   footer {
     margin-top: 40px;
     padding-top: 16px;
@@ -289,6 +314,13 @@
     </div>
   </header>
 
+  {% if auth_on %}
+  <div class="who">
+    <span>Signed in as <strong>{{ user_name }}</strong>{% if not can_operate %} (view only){% endif %}</span>
+    <a href="/logout">Sign out</a>
+  </div>
+  {% endif %}
+
   <div class="conn" id="conn" data-state="checking" role="status" aria-live="polite">
     <span class="dot" aria-hidden="true"></span>
     <span id="connText">Checking the server…</span>
@@ -299,7 +331,7 @@
   <div class="tabs" role="tablist" aria-label="Pawblic Address">
     <button id="tabAnnounce" role="tab" type="button" aria-selected="true" aria-controls="panelAnnounce">Announce</button>
     <button id="tabLive" role="tab" type="button" aria-selected="false" aria-controls="panelLive" tabindex="-1">Live</button>
-    <button id="tabSettings" role="tab" type="button" aria-selected="false" aria-controls="panelSettings" tabindex="-1">Settings</button>
+    <button id="tabSettings" role="tab"{% if not is_admin %} hidden{% endif %} type="button" aria-selected="false" aria-controls="panelSettings" tabindex="-1">Settings</button>
   </div>
 
   <div id="panelAnnounce" role="tabpanel" aria-labelledby="tabAnnounce">

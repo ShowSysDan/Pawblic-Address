@@ -5,3 +5,4 @@ cert.pem
 key.pem
 settings.json.tmp
 .pytest_cache/
+.env

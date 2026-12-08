@@ -28,7 +28,15 @@ branch.
 ## Rules for the code
 
 - **No orphaned ffmpeg.** Every ffmpeg process is started by `relay.FFmpegRelay` and
-  stopped by its `stop()` in a `finally`. Don't start subprocesses anywhere else.
+  stopped by its `stop()` in a `finally`. Don't start subprocesses anywhere else. The one
+  exception: `auth.load_driver()` may run `pip install -r requirements.txt` once at
+  startup, before serving (argument list, time limit), because updates are only `git pull`
+  and a restart.
+- **Updates are `git pull` + restart.** Anything an update needs (new `.env` keys, new
+  packages) happens by itself at startup: add new `.env` keys to `envfile.KNOWN`
+  (append-only, never change a value). Never touch the shared sign-in schema's structure.
+- **Sign-in gates everything.** New routes go in `app.ACCESS` with their level (`view`,
+  `operate`, `admin`, or `None` for public); an unlisted route needs a signed-in user.
 - **Never block the WebSocket thread.** Writes to ffmpeg go through the relay's queue.
   Anything that waits needs a timeout.
 - **No shell.** Pass ffmpeg its arguments as a list. Every setting is validated in
