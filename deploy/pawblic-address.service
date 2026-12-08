@@ -11,6 +11,8 @@ Type=simple
 User=@USER@
 WorkingDirectory=@APP_DIR@
 ExecStart=@APP_DIR@/.venv/bin/python @APP_DIR@/app.py
+# Other settings (sign-in) are in @APP_DIR@/.env, which the app reads and adds new keys
+# to on start. An Environment= line here wins over the same key in .env.
 Environment=PORT=@PORT@
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure

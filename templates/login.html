@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en" data-version="{{ version }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#232a33">
+<title>Sign in · Pawblic Address</title>
+<meta name="application-name" content="Pawblic Address">
+<meta name="apple-mobile-web-app-title" content="PA">
+<link rel="icon" href="/static/logo.svg?v={{ version }}" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v={{ version }}">
+<style>
+  :root {
+    --bg: #232a33;
+    --surface: #2e3742;
+    --line: #3c4752;
+    --text: #eef1f4;
+    --muted: #96a1ad;
+    --ring: #4e5a67;
+    --brand: #f4b740;
+    --error-text: #ffb4b0;
+    --focus: var(--brand);
+    box-sizing: border-box;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  *, *::before, *::after { box-sizing: inherit; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+  }
+  main { max-width: 420px; margin: 0 auto; padding: 28px 24px 48px; }
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .brand img { flex: none; width: 48px; height: 48px; }
+  h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.2; margin: 0 0 2px; }
+  h1 span { color: var(--brand); }
+  .lede { margin: 0; color: var(--muted); }
+  form, .box { margin-top: 28px; border-top: 1px solid var(--line); padding-top: 20px; }
+  h2 { font-size: 17px; font-weight: 600; margin: 0 0 14px; }
+  label { display: block; margin: 14px 0 6px; color: var(--muted); }
+  input {
+    width: 100%;
+    min-height: 48px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 17px; /* 16 px or more: iOS doesn't zoom in on focus */
+  }
+  input:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  button, .button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 48px;
+    margin-top: 22px;
+    padding: 0 20px;
+    border: 1px solid var(--brand);
+    border-radius: 8px;
+    background: var(--brand);
+    color: #1d232b;
+    font: inherit;
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .button.quiet { background: transparent; color: var(--brand); }
+  button:focus-visible, .button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .error { margin: 0 0 6px; padding: 10px 12px; border-radius: 8px; background: rgba(232, 50, 44, .14);
+           color: var(--error-text); }
+  .hint { margin: 18px 0 0; color: var(--muted); font-size: 14px; }
+  footer {
+    margin-top: 40px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 13px;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+<main>
+  <header class="brand">
+    <img src="/static/logo.svg?v={{ version }}" alt="">
+    <div>
+      <h1><span>Paw</span>blic Address</h1>
+      <p class="lede">A paging mic for the Q-SYS Core.</p>
+    </div>
+  </header>
+
+  {% if message %}
+  <div class="box" role="alert">
+    <p class="error">{{ message }}</p>
+    {% if signed_in %}
+    <a class="button quiet" href="/logout">Sign out</a>
+    {% else %}
+    <a class="button quiet" href="/login">Sign in</a>
+    {% endif %}
+  </div>
+  {% else %}
+  <form method="post" action="/login" autocomplete="on">
+    <h2>Sign in</h2>
+    {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+    <input type="hidden" name="next" value="{{ next }}">
+    <label for="username">Username</label>
+    <input id="username" name="username" value="{{ username }}" autocomplete="username"
+           autocapitalize="none" autocorrect="off" spellcheck="false" required {% if not username %}autofocus{% endif %}>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required
+           {% if username %}autofocus{% endif %}>
+    <button type="submit">Sign in</button>
+    <p class="hint">Same account as 321Theater and the other apps.</p>
+  </form>
+  {% endif %}
+
+  <footer>Pawblic Address v{{ version }}</footer>
+</main>
+</body>
+</html>

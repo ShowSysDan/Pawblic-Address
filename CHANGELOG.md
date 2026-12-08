@@ -3,6 +3,43 @@
 Every change to Pawblic Address gets a new version number here and in `version.py`
 (see CLAUDE.md). Newest first.
 
+## [0.9.0] - 2026-12-08
+
+### Added
+- **Sign-in with the family's shared accounts** (the same as 321Theater, QSYSRadio and the
+  other apps). Turned on by `DATABASE_URL` and `AUTH_DB_SCHEMA` (default `shared`) in the
+  new `.env`; with `DATABASE_URL` empty nothing changes (no login), and the log says so at
+  every start. Sessions are rows in `<schema>.app_sessions` with the family's `session`
+  cookie, so signing in or out here does it for every app; users are only read.
+- Who may do what: app users (or admins) sign in and see the page; read-only accounts can
+  watch but not record, announce, stop announcements or go live; only admins
+  (`is_app_admin` or role `admin`) see **Settings** and can send the syslog test. Checked
+  on the page, the API and both WebSockets (at the handshake, before the floor or the
+  stream is touched). `/api/health` stays public.
+- A sign-in page in Pawblic Address's look, phone-sized, and **Signed in as … / Sign out**
+  at the top of the page. `GET /api/me`. The page goes to the sign-in page when a session
+  runs out.
+- `.env` next to `app.py` for per-machine settings. On every start the app adds any new
+  keys to it (append-only, with a comment each, mode 600), so an update is `git pull` and
+  a restart. If sign-in is configured but psycopg2 isn't installed yet, the app installs
+  `requirements.txt` into its own venv once at start (3-minute limit).
+- Events `login`, `login_failed`, `login_refused`, `login_rate_limited`, `logout`,
+  `auth_refused`, `ws_refused`, `auth_unavailable`, `env_keys_added`, `pip_install`.
+
+### Changed
+- `page_start`, `settings_changed`, `syslog_test` and `console_open` have a `user` field
+  while sign-in is on.
+- Updating is now `git pull` and `sudo systemctl restart pawblic-address`; re-running the
+  install script still works but isn't needed. Needs `psycopg2-binary` (installed by
+  itself, see above).
+
+### Security
+- Sign-in fails closed: if the database can't be reached, or the shared tables are missing
+  or not granted, or the settings are invalid, the page, API and WebSockets answer 503.
+  15 sign-in attempts a minute per address; sign-ins posted from another site are
+  refused; a session id the browser made up is never adopted; a new one is made at every
+  sign-in.
+
 ## [0.8.0] - 2026-10-12
 
 ### Added

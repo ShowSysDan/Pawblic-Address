@@ -123,7 +123,9 @@ class Server:
                        "syslog_host": "127.0.0.1", "syslog_port": syslog_port}, f)
         self.port = free_port()
         self.log = open(os.path.join(self.dir, "server.log"), "w")
-        env = {**os.environ, "PORT": str(self.port), "SETTINGS_FILE": settings_path}
+        # Its own .env (sign-in off), so the soak doesn't add one to the checkout.
+        env = {**os.environ, "PORT": str(self.port), "SETTINGS_FILE": settings_path,
+               "ENV_FILE": os.path.join(self.dir, ".env"), "DATABASE_URL": ""}
         self.proc = subprocess.Popen([sys.executable, "app.py"], cwd=ROOT, env=env,
                                      stdout=self.log, stderr=subprocess.STDOUT)
         self.base = None
