@@ -12,10 +12,17 @@ missing or not granted, sign-in answers 503 and the log names the GRANT that's m
 A session may have been made by a sister app, so PA never trusts its flags: it re-reads
 the user and keeps its own verdict under the session key 'pawblic', refreshed every 5 min.
 
-  sign in   is_app_user OR is_app_admin OR role 'admin' (and no pending password change)
+  sign in   allowed in (and no pending password change)
   view      everyone allowed in: the page, the announcement status, the latency link
   operate   allowed in and not is_readonly: record/announce, go live, stop announcements
-  admin     is_app_admin OR role 'admin': settings and the syslog test
+  admin     settings and the syslog test
+
+Who is allowed in, and who is an admin, depends on APP_ACCESS_ENFORCE (app_access.py):
+
+  0 (default)  the old rule: is_app_user OR is_app_admin OR role 'admin'; admin is
+               is_app_admin OR role 'admin'. The log says whom 321Theater would refuse.
+  1            321Theater's answer for this app ("<schema>".app_access_check), asked at
+               sign-in and on each request, remembered for 30 s in memory, never in the session.
 
 The database being unreachable while sign-in is on refuses everything (503): fail closed.
 Every wait has a timeout: connect 5 s, each statement 5 s.
@@ -41,12 +48,17 @@ from werkzeug.datastructures import CallbackDict
 from werkzeug.security import check_password_hash
 
 import events
+from app_access import ENFORCE_KEY, AccessUnavailable, AppAccess, parse_enforce
+from version import VERSION
 
 log = logging.getLogger("pa.auth")
 
 APP_KEY = "pawblic"                 # this app's own verdict in the shared session row
 APP_NAME = "Pawblic Address"
+REGISTRY_KEY = "pawblic-address"    # this app in 321Theater's list. Permanent: a new key has no users
+DESCRIPTION = "Turns any phone's web browser into a paging mic for a Q-SYS system."
 RECHECK_S = 300
+WATCH_S = 20                        # enforce: how often a connected phone's access is asked again
 LIFETIME = timedelta(hours=12)
 LOGIN_LIMIT, LOGIN_WINDOW_S = 15, 60
 CONNECT_TIMEOUT_S = 5
@@ -324,6 +336,7 @@ def _rollback(conn):
 # ---- State -------------------------------------------------------------------------------
 
 _store = None         # PgStore (or a test fake) while sign-in is on
+_gate = None          # AppAccess: 321Theater's answer (None: the old rule alone)
 _broken = None        # sign-in is configured but can't work (bad setting, no driver): refuse all
 _on = False
 _saved_interface = None
@@ -335,12 +348,14 @@ def enabled() -> bool:
     return _on
 
 
-def enable(app, store=None, broken: str = None, secure: bool = False, domain=None):
-    """Turn sign-in on: `store` for the shared tables, or `broken` (why not) to refuse everything."""
-    global _store, _broken, _on, _saved_interface
+def enable(app, store=None, broken: str = None, secure: bool = False, domain=None,
+           gate=None):
+    """Turn sign-in on: `store` for the shared tables, or `broken` (why not) to refuse everything.
+    `gate` asks 321Theater who may use this app."""
+    global _store, _gate, _broken, _on, _saved_interface
     if not _on:
         _saved_interface = app.session_interface
-    _store, _broken, _on = store, broken, True
+    _store, _gate, _broken, _on = store, gate, broken, True
     _problems.update(at=-1e9, list=[])
     app.config.update(SESSION_COOKIE_NAME="session", SESSION_COOKIE_HTTPONLY=True,
                       SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_PATH="/",
@@ -351,10 +366,29 @@ def enable(app, store=None, broken: str = None, secure: bool = False, domain=Non
 
 
 def disable(app):
-    global _store, _broken, _on
+    global _store, _gate, _broken, _on
     if _on and _saved_interface is not None:
         app.session_interface = _saved_interface
-    _store, _broken, _on = None, None, False
+    _store, _gate, _broken, _on = None, None, None, False
+
+
+def _access_event(event, **fields):
+    """app_access.py's log lines, as events."""
+    level = logging.WARNING
+    if event == "access_mode":
+        level = logging.INFO
+    elif event in ("access_unavailable", "access_not_registered") and _gate and _gate.enforce:
+        level = logging.ERROR
+    events.emit(event, level=level, **fields)
+
+
+def _make_gate(store, env) -> AppAccess:
+    enforce, problem = parse_enforce(env.get(ENFORCE_KEY))
+    if problem:
+        log.warning("%s", problem)
+    return AppAccess(store._connect, REGISTRY_KEY, APP_NAME, description=DESCRIPTION,
+                     url=env.get("APP_URL"), version=VERSION, shared_schema=store.schema,
+                     enforce=enforce, notify=_access_event)
 
 
 def setup(app, requirements: str, env=None) -> str:
@@ -377,13 +411,16 @@ def setup(app, requirements: str, env=None) -> str:
                     f"-m pip install -r {requirements}, then restart", where="startup")
         enable(app, broken=SIGNIN_UNAVAILABLE, secure=cfg["secure"], domain=cfg["domain"])
         return "broken"
-    enable(app, PgStore(cfg["url"], cfg["schema"], driver), secure=cfg["secure"], domain=cfg["domain"])
+    store = PgStore(cfg["url"], cfg["schema"], driver)
+    enable(app, store, secure=cfg["secure"], domain=cfg["domain"],
+           gate=_make_gate(store, os.environ if env is None else env))
     log.info("sign-in is ON: users from %s, schema %s", describe_url(cfg["url"]), cfg["schema"])
     try:
         shared_problems(where="startup")
     except Unavailable as e:
         unavailable(f"the user database can't be reached yet ({e}); requests get 503 until it can",
                     where="startup")
+    _gate.start()   # puts the app in 321Theater's list; never stops the start
     return "on"
 
 
@@ -511,6 +548,7 @@ def _get_user(field, value):
 
 
 def verdict(u: dict) -> dict:
+    """The old rule's answer, kept in the session. See _decide() for who has the last word."""
     allowed = bool(u.get("is_app_user") or u.get("is_app_admin") or u.get("role") == "admin")
     deny = None
     if not allowed:
@@ -520,7 +558,29 @@ def verdict(u: dict) -> dict:
     return {"uid": u["id"], "at": time.time(), "deny": deny,
             "name": u.get("display_name") or u["username"],
             "operate": allowed and not u.get("is_readonly"),
+            "readonly": bool(u.get("is_readonly")),
             "admin": bool(u.get("is_app_admin") or u.get("role") == "admin")}
+
+
+def _decide(v: dict, uid, username, fresh: bool = False) -> tuple:
+    """(deny, admin, operate) for a user with the old rule's verdict `v`. With
+    APP_ACCESS_ENFORCE=1 321Theater's answer replaces the old rule's, and only is_readonly is
+    kept from `v`. Raises Unavailable when it gives none. Never store the result in the session."""
+    deny, admin, operate = v["deny"], bool(v["admin"]), bool(v["operate"])
+    if _gate is None or (deny and not _gate.enforce):
+        return deny, admin, operate
+    try:
+        answer = _gate.decide(uid, username, old_admin=admin, fresh=fresh)
+    except AccessUnavailable as e:   # already logged as access_unavailable
+        if isinstance(e.__cause__, DatabaseDown):
+            raise DatabaseDown(DB_DOWN) from None
+        raise SharedMissing(SIGNIN_UNAVAILABLE) from None
+    if answer is None:
+        return deny, admin, operate
+    deny = None
+    if not answer.allowed:
+        deny = CHANGE_PASSWORD if answer.reason == "must_change_password" else NO_ACCESS
+    return deny, answer.is_admin, not v["readonly"]
 
 
 def current_user():
@@ -537,7 +597,8 @@ def current_user():
     if uid is not None:
         v = session.get(APP_KEY)
         if (not isinstance(v, dict) or v.get("uid") != uid
-                or not isinstance(v.get("at"), (int, float)) or time.time() - v["at"] > RECHECK_S):
+                or not isinstance(v.get("at"), (int, float)) or time.time() - v["at"] > RECHECK_S
+                or (_gate is not None and _gate.enforce and "readonly" not in v)):   # from before 0.10
             try:
                 u = _get_user("id", uid) if isinstance(uid, int) and not isinstance(uid, bool) else None
             except DatabaseDown as e:
@@ -549,11 +610,46 @@ def current_user():
             else:
                 v = session[APP_KEY] = verdict(u)
         if v is not None:
+            deny, admin, operate = _decide(v, uid, session.get("username"))
             user = {"user_id": uid, "username": session.get("username"), "name": v["name"],
-                    "deny": v["deny"], "operate": bool(v["operate"]) and not v["deny"],
-                    "admin": bool(v["admin"]) and not v["deny"]}
+                    "deny": deny, "operate": operate and not deny, "admin": admin and not deny}
     g._pa_user = user
     return user
+
+
+class PhoneWatch:
+    """Asks 321Theater again, every WATCH_S, about somebody whose audio WebSocket is open.
+    The question runs in its own thread, so the WebSocket thread never waits for it."""
+
+    def __init__(self, uid, username):
+        self.uid, self.username, self.gate = uid, username, _gate
+        self.refused = None        # why this phone must go, or None
+        self.unknown = False       # the last question got no answer: nobody new goes live
+        self._next = time.monotonic() + WATCH_S
+        self._thread = None
+
+    def poll(self):
+        if time.monotonic() < self._next or (self._thread and self._thread.is_alive()):
+            return
+        self._next = time.monotonic() + WATCH_S
+        self._thread = threading.Thread(target=self._ask, name="phone-access", daemon=True)
+        self._thread.start()
+
+    def _ask(self):
+        try:
+            answer = self.gate.decide(self.uid, self.username, fresh=True)
+        except AccessUnavailable:        # already logged as access_unavailable
+            self.unknown = True
+            return
+        self.unknown = False
+        if not answer.allowed:
+            self.refused = CHANGE_PASSWORD if answer.reason == "must_change_password" else NO_ACCESS
+
+
+def watch_phone():
+    """A PhoneWatch for this request's user; None when 321Theater doesn't decide."""
+    u = current_user()
+    return PhoneWatch(u["user_id"], u["username"]) if u and _gate and _gate.enforce else None
 
 
 _attempts, _attempts_lock = {}, threading.Lock()
@@ -589,8 +685,12 @@ def attempt_login(username: str, password: str):
     if not ok:
         return False, "Invalid username or password.", "bad password"
     v = verdict(user)
-    if v["deny"]:
-        return False, v["deny"], "no access" if v["deny"] == NO_ACCESS else "must change password"
+    try:
+        deny = _decide(v, user["id"], user["username"], fresh=True)[0]
+    except Unavailable as e:
+        return False, str(e), "unavailable"
+    if deny:
+        return False, deny, "no access" if deny == NO_ACCESS else "must change password"
     session.clear()                                   # fresh sid: session-fixation defence
     session.sid, session.new = secrets.token_urlsafe(32), True
     session.update(user_id=user["id"], username=user["username"], display_name=v["name"],
