@@ -139,7 +139,7 @@ def _refuse(status: int, msg: str, reason: str, user=None):
                   path=request.path, reason=reason)
     if request.path.startswith("/ws/"):
         events.emit("ws_refused", **fields)
-    elif status != 503:  # 503s are logged as auth_unavailable
+    elif status != 503:  # 503s are logged as auth_unavailable or access_unavailable
         events.emit("auth_refused", **fields)
     if endpoint in PAGES:
         return _auth_page(status, message=msg, signed_in=user is not None)
@@ -161,7 +161,7 @@ def _check_access():
         return None
     try:
         u = auth.current_user()
-    except auth.Unavailable as e:  # already logged as auth_unavailable
+    except auth.Unavailable as e:  # already logged (auth_unavailable, access_unavailable)
         return _refuse(503, str(e), "sign-in unavailable")
     finally:
         if request.path.startswith("/ws/"):
@@ -232,7 +232,7 @@ def login():
                     reason=reason)
         status = 403
     elif reason == "unavailable":
-        status = 503   # auth_unavailable is already logged
+        status = 503   # already logged (auth_unavailable, access_unavailable)
     else:
         events.emit("login_failed", level=logging.WARNING, user=username, client=client,
                     reason="wrong username or password")
@@ -497,7 +497,8 @@ def ping(ws):
 def audio(ws):
     """See _run_phone for the protocol."""
     try:
-        _run_phone(ws, request.remote_addr, request.headers.get("User-Agent", ""), _who())
+        _run_phone(ws, request.remote_addr, request.headers.get("User-Agent", ""), _who(),
+                   auth.watch_phone())
     finally:
         _close(ws)
 
@@ -532,7 +533,7 @@ def _take_floor(ws, client: str, user_agent: str, user=None):
     return page
 
 
-def _run_phone(ws, client: str, user_agent: str, user=None):
+def _run_phone(ws, client: str, user_agent: str, user=None, watch=None):
     """One phone, from opening the mic to leaving the page.
 
     Phone -> server: {"type": "hello", "sampleRate": 48000} first, then any of
@@ -559,6 +560,11 @@ def _run_phone(ws, client: str, user_agent: str, user=None):
         while True:
             data = ws.receive(timeout=POLL_S)
             now = time.monotonic()
+            if watch:
+                watch.poll()
+                if watch.refused:
+                    reason = "no_access"
+                    raise _Refused(watch.refused)
             if page and page.limit_s and now - page.started >= page.limit_s:
                 # A phone left live (in a pocket, say): mute it. It can go live again.
                 minutes = round(page.limit_s / 60)
@@ -595,6 +601,8 @@ def _run_phone(ws, client: str, user_agent: str, user=None):
                 msg, kind = {}, None
             if kind == "ping":
                 _pong(ws, msg)
+            elif kind == "talk" and not page and watch and watch.unknown:
+                _send(ws, type="refused", msg=auth.DB_DOWN)
             elif kind == "talk" and not page:
                 page = _take_floor(ws, client, user_agent, user)
                 last_audio = now

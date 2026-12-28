@@ -12,6 +12,7 @@ import secrets
 import stat
 import subprocess
 import threading
+import time
 from datetime import timedelta
 
 import pytest
@@ -22,7 +23,8 @@ from werkzeug.serving import make_server
 import app as pa
 import auth
 import envfile
-from test_app import core, server, connect, recv, send, go_live, wait_line_free  # noqa: F401
+from test_app_access import DB
+from test_app import core, server, connect, recv, send, go_live, wait_for, wait_line_free  # noqa: F401
 
 _HASH = {pw: generate_password_hash(pw, method="pbkdf2:sha256:1000") for pw in
          ("alice-pw", "bob-pw", "ro-pw", "nope-pw", "chg-pw")}
@@ -129,13 +131,15 @@ def sid_of(client):
 def test_env_file_created_with_every_key_mode_600(tmp_path):
     path = tmp_path / ".env"
     added = envfile.ensure(str(path))
-    assert added == ["AUTH_DB_SCHEMA", "DATABASE_URL", "SESSION_COOKIE_SECURE", "SESSION_COOKIE_DOMAIN"]
+    assert added == ["AUTH_DB_SCHEMA", "DATABASE_URL", "SESSION_COOKIE_SECURE", "SESSION_COOKIE_DOMAIN",
+                     "APP_ACCESS_ENFORCE", "APP_URL"]
     text = path.read_text()
     assert "\nAUTH_DB_SCHEMA=shared\n" in text and "\nDATABASE_URL=\n" in text
     assert "\n# SESSION_COOKIE_SECURE=1\n" in text and "\n# SESSION_COOKIE_DOMAIN=" in text
     assert "postgresql://" in text  # the example is in the comment
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    assert envfile.parse(text) == {"AUTH_DB_SCHEMA": "shared", "DATABASE_URL": ""}
+    assert envfile.parse(text) == {"AUTH_DB_SCHEMA": "shared", "DATABASE_URL": "",
+                                    "APP_ACCESS_ENFORCE": "0"}
 
 
 def test_env_file_only_appends_missing_keys(tmp_path):
@@ -143,7 +147,7 @@ def test_env_file_only_appends_missing_keys(tmp_path):
     path.write_text("DATABASE_URL='postgresql://u:p@db:5432/family'\nPORT=8443")
     os.chmod(path, 0o644)
     assert envfile.ensure(str(path)) == ["AUTH_DB_SCHEMA", "SESSION_COOKIE_SECURE",
-                                         "SESSION_COOKIE_DOMAIN"]
+                                         "SESSION_COOKIE_DOMAIN", "APP_ACCESS_ENFORCE", "APP_URL"]
     text = path.read_text()
     assert text.startswith("DATABASE_URL='postgresql://u:p@db:5432/family'\nPORT=8443\n")
     assert envfile.parse(text)["DATABASE_URL"] == "postgresql://u:p@db:5432/family"
@@ -487,6 +491,142 @@ def test_missing_shared_tables_refuse_sign_in(store, client, evts):
     assert r.status_code == 503 and "can&#39;t use the shared user tables" in r.get_data(as_text=True)
     assert login(client, "alice").status_code == 503
     assert "GRANT SELECT" in evts("auth_unavailable")[0]
+
+
+# ---- 321Theater's answer (APP_ACCESS_ENFORCE) -------------------------------------------
+
+NO, USER, ADMIN = (0, 0, "no_access", 0), (1, 0, "ok", 0), (1, 1, "ok", 0)
+
+
+def _gated(enforce, **rows):
+    """Sign-in on with a gate; `rows` is 321Theater's answer by username."""
+    s, db = FakeStore(), DB()
+    ids = {u["username"]: uid for uid, u in s.users.items()}
+    db.rows = {ids[name]: row for name, row in rows.items()}
+    gate = auth.AppAccess(db.connect, auth.REGISTRY_KEY, auth.APP_NAME, enforce=enforce,
+                          notify=auth._access_event)
+    auth.enable(pa.app, s, gate=gate)
+    gate.start()
+    return s, db, gate
+
+
+def test_observe_changes_nothing_but_the_log(client, evts):
+    _gated(False, alice=USER, bob=NO)
+    assert login(client, "alice").status_code == 302
+    assert client.get("/api/settings").status_code == 200      # the old rule: still an admin
+    assert "reason=not_app_admin" in evts("access_would_lose_admin")[0]
+    assert login(client, "bob").status_code == 302
+    assert client.get("/api/me").status_code == 200
+    assert evts("access_would_refuse") == ["event=access_would_refuse user=bob uid=2 reason=no_access"]
+    assert login(client, "nope").status_code == 403 and not evts("access_refused")
+
+
+def test_observe_with_no_answer_keeps_signing_in(client, evts):
+    _, db, _ = _gated(False)
+    db.down = True
+    assert login(client, "bob").status_code == 302
+    assert client.get("/").status_code == 200
+    assert len(evts("access_unavailable")) == 1
+
+
+def test_enforce_at_sign_in(client, evts):
+    s, db, _ = _gated(True, alice=NO, bob=ADMIN, ro=ADMIN, chg=(1, 1, "ok", 1))
+    r = login(client, "alice")                                 # role admin alone isn't enough
+    assert r.status_code == 403 and "does not have access" in r.get_data(as_text=True)
+    assert "user=alice uid=1 reason=no_access" in evts("access_refused")[0]
+    r = login(client, "chg")
+    assert r.status_code == 403 and "change your password in 321Theater" in r.get_data(as_text=True)
+    assert s.sessions == {}
+    assert login(client, "alice", "wrong").status_code == 401  # says nothing about the account
+    assert login(client, "bob").status_code == 302
+    assert client.get("/api/settings").status_code == 200
+    assert login(client, "ro").status_code == 302              # read-only still can't page
+    me = client.get("/api/me").get_json()
+    assert me["operate"] is False and me["admin"] is True
+    db.down = True
+    assert login(client, "bob").status_code == 503
+
+
+def test_enforce_on_each_request(client):
+    s, db, gate = _gated(True, alice=USER)
+    gate.access._ttl = 0
+    sid = _session_for(s, 1, "alice")                          # made by a sister app
+    client.set_cookie("session", sid)
+    me = client.get("/api/me").get_json()
+    assert me["operate"] is True and me["admin"] is False
+    assert client.get("/api/settings").status_code == 403
+    assert 'data-admin="0"' in client.get("/").get_data(as_text=True)
+    db.rows[1] = NO
+    r = client.get("/")
+    assert r.status_code == 403 and "does not have access" in r.get_data(as_text=True)
+    assert client.get("/api/me").status_code == 403
+    assert client.get("/login").status_code == 200             # no redirect loop
+    assert sid in s.sessions                                   # still signed in to the other apps
+    db.rows[1] = ADMIN
+    assert client.get("/api/settings").status_code == 200
+    db.down = True
+    assert client.get("/").status_code == client.get("/api/me").status_code == 503
+    assert client.get("/api/health").status_code == 200
+
+
+@pytest.mark.parametrize("name, operate", [("nope", True), ("ro", False)])
+def test_enforce_overrules_an_old_refusal_in_the_session(client, name, operate):
+    s, _, _ = _gated(True, **{name: USER})
+    uid = next(u["id"] for u in s.users.values() if u["username"] == name)
+    s.users[uid]["is_app_user"] = 0
+    old = auth.verdict(s.users[uid])
+    assert old["deny"] == auth.NO_ACCESS
+    now = auth.utcnow()
+    sid = secrets.token_urlsafe(32)
+    s.save_session(sid, uid, json.dumps({"user_id": uid, "username": name, "pawblic": old}),
+                   now, now + timedelta(hours=1))
+    client.set_cookie("session", sid)
+    assert client.get("/api/me").get_json()["operate"] is operate
+
+
+def test_enforce_at_the_websocket_handshake(ws_base, evts):
+    s, _, _ = _gated(True, bob=NO, ro=USER)
+    with pytest.raises(Exception):
+        _ws(ws_base, "/ws/audio", _session_for(s, 2, "bob"))
+    assert 'reason="no access"' in evts("ws_refused")[0]
+    _ws(ws_base, "/ws/ping", _session_for(s, 3, "ro")).close()
+
+
+def test_enforce_reaches_a_phone_that_is_live(server, evts, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(auth, "WATCH_S", 0.2)
+    s, db, _ = _gated(True, bob=USER)
+    ws = _ws(server, "/ws/audio", _session_for(s, 2, "bob"))
+    send(ws, type="hello", sampleRate=48000)
+    assert recv(ws)["type"] == "ready"
+    send(ws, type="talk")
+    assert recv(ws)["type"] == "live"
+    db.down = True                                             # no answer: carries on...
+    wait_for(lambda: evts("access_unavailable"))
+    assert pa._page is not None
+    send(ws, type="mute")
+    assert recv(ws)["type"] == "muted"
+    send(ws, type="talk")                                      # ...but can't go live
+    assert recv(ws)["type"] == "refused"
+    db.down = False
+    time.sleep(0.9)
+    send(ws, type="talk")
+    assert recv(ws)["type"] == "live"
+    db.rows[2] = NO
+    m = recv(ws)
+    assert m["type"] == "error" and "does not have access" in m["msg"]
+    wait_line_free()
+    assert "reason=no_access" in evts("page_stop")[-1]
+
+
+def test_setup_reads_the_mode(monkeypatch, caplog, evts):
+    pytest.importorskip("psycopg2")
+    env = {"AUTH_DB_SCHEMA": "shared", "DATABASE_URL": "postgresql://app:app@127.0.0.1:1/family"}
+    assert auth.setup(pa.app, "requirements.txt", env=env) == "on"    # no database: still starts
+    assert not auth._gate.enforce and evts("access_not_registered")
+    auth.setup(pa.app, "requirements.txt", env={**env, "APP_ACCESS_ENFORCE": "maybe"})
+    assert not auth._gate.enforce and "is not 0 or 1" in caplog.text
+    auth.setup(pa.app, "requirements.txt", env={**env, "APP_ACCESS_ENFORCE": "1"})
+    assert auth._gate.enforce and "mode=enforce" in evts("access_mode")[-1]
 
 
 # ---- WebSockets ----------------------------------------------------------------------

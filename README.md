@@ -234,6 +234,8 @@ service file or before `python app.py` win over `.env`:
 | `AUTH_DB_SCHEMA`| `shared`       | Sign-in: the schema with `users` and `app_sessions`. Empty: no login |
 | `SESSION_COOKIE_SECURE` | off    | `1`: the session cookie is HTTPS-only |
 | `SESSION_COOKIE_DOMAIN` | none   | Share the session cookie across hosts under this domain |
+| `APP_ACCESS_ENFORCE` | `0`       | Sign-in: `1`: 321Theater decides who may use this app. See [Who decides](#who-decides-321theaters-connected-apps) |
+| `APP_URL`       | none           | Sign-in: this app's address, shown in 321Theater's list of apps |
 
 ### Sign-in
 
@@ -241,6 +243,8 @@ With `DATABASE_URL` and `AUTH_DB_SCHEMA` set, the page asks people to sign in wi
 family account (the same one as 321Theater, QSYSRadio and the other apps). Signing in to
 any of them signs you in to all of them on the same host, and **Sign out** (top of the page)
 signs you out of all of them.
+
+By default (`APP_ACCESS_ENFORCE=0`):
 
 | Account | Can |
 |---------|-----|
@@ -252,14 +256,55 @@ Anyone else is told their account has no access (they stay signed in to the othe
 an account that must change its password is sent to 321Theater first. Permissions are
 re-read from the database every 5 minutes.
 
+#### Who decides: 321Theater's Connected Apps
+
+321Theater 3.110.0 and later has a list of apps, and an admin selects there who may use each
+one. Pawblic Address adds itself to the list when it starts. `APP_ACCESS_ENFORCE` says what
+its answer is used for:
+
+- **`0`, observe (the default)**: the table above decides, as before. The log says whom
+  321Theater would refuse (`access_would_refuse`) or no longer make an administrator
+  (`access_would_lose_admin`). If the list isn't there or can't be read, sign-in still works.
+- **`1`, enforce**: 321Theater decides, at sign-in and on each request (an answer is
+  remembered for 30 seconds). To get in, an account needs **App User** or **App Admin**
+  *and* access to Pawblic Address; **App Admin** with access is an administrator here.
+  `is_readonly` works as before. **Role `admin` alone no longer gives access or admin**:
+  those people need App User or App Admin, plus access. Anyone else gets a "no access" page
+  (403) and stays signed in to the other apps. No answer from the database is a 503. A phone
+  that's already connected isn't cut off; it's checked the next time it connects.
+
+To switch over:
+
+1. Update 321Theater to 3.110.0 or later.
+2. If Pawblic Address has its own database role, the database owner runs, once (with your
+   role and schema):
+   ```sql
+   GRANT USAGE ON SCHEMA shared TO pawblic;
+   GRANT SELECT ON shared.app_access_check TO pawblic;
+   GRANT SELECT, INSERT, UPDATE ON shared.app_registry TO pawblic;
+   ```
+   Don't give it write rights on `app_access` or `users`.
+3. Update Pawblic Address and restart it. It shows up in 321Theater under
+   **Settings → Connected Apps**, with no users.
+4. Select its users there.
+5. Watch the log for a while. When `access_would_refuse` and `access_would_lose_admin` name
+   only people who should lose it, set `APP_ACCESS_ENFORCE=1` in `.env` and restart.
+
+To undo it, set it back to `0` and restart.
+
+#### Good to know
+
 - Users are only read (`SELECT` on `<schema>.users`); sessions are rows in
   `<schema>.app_sessions` (`SELECT, INSERT, UPDATE, DELETE`). Pawblic Address never creates
-  or changes tables. If they're missing or not granted, sign-in answers 503 and the log
-  (`auth_unavailable`) names the `GRANT` that's needed.
+  or changes tables. If these two are missing or not granted, sign-in answers 503 and the log
+  (`auth_unavailable`) names the `GRANT` that's needed. The only other thing it writes is its
+  own row in `<schema>.app_registry`.
 - If the database can't be reached, the page and its API are refused (503) rather than
   opened to everyone. `/api/health` stays open.
 - The phone's audio and latency WebSockets are checked when they connect, before anything
-  else happens.
+  else happens. With `APP_ACCESS_ENFORCE=1` a connected phone is asked about again every 20
+  seconds: when its access is gone it is muted and disconnected. If the database doesn't
+  answer, a page that is already live carries on, but nobody can go live.
 - 15 sign-in attempts a minute per address, then a wait.
 
 ## Q-SYS side
@@ -370,13 +415,20 @@ the always-on ffmpeg to the Core.
 | `logout` | info | Someone tapped **Sign out** | `user`, `client` |
 | `auth_refused` | warning | A request was refused by sign-in: not signed in (API calls only; the page just goes to the sign-in page), no access, read-only, or not an admin | `client`, `user`, `path`, `reason` (`sign in required`, `no access`, `must change password`, `read-only`, `admins only`) |
 | `ws_refused` | warning | The same, for the audio or latency WebSocket (refused at the handshake) | `client`, `user`, `path`, `reason` (as above, or `sign-in unavailable`) |
+| `access_mode` | info | At start, with sign-in on: who decides | `mode` (`observe`, `enforce`) |
+| `access_would_refuse` | warning | Observe: someone the old rule lets in, whom 321Theater would refuse. At most every 10 minutes per user and reason | `user`, `uid`, `reason` (`locked`, `pending`, `not_app_user`, `no_access`, `must_change_password`, `unknown`) |
+| `access_would_lose_admin` | warning | Observe: an administrator by the old rule, who wouldn't be one in 321Theater. At most every 10 minutes per user | `user`, `uid`, `reason` (`not_app_admin`) |
+| `access_refused` | warning | Enforce: 321Theater's answer was no (next to `login_refused` or `auth_refused`, with its reason). At most once a minute per user and reason | `user`, `uid`, `reason` (as for `access_would_refuse`) |
+| `access_unavailable` | error / warning | 321Theater's answer couldn't be read. Enforce (error): requests get 503. Observe (warning): nothing changes, asked again after 5 minutes | `reason`, `detail` (what's needed, with the `GRANT`s) |
+| `access_not_registered` | error / warning | At start, the app couldn't add itself to 321Theater's list (error with enforce on; it tries again later), or `APP_URL` isn't `http(s)://` and was left out | `detail` |
 | `auth_unavailable` | error | Sign-in can't be checked, so requests get 503: the database can't be reached, the shared tables are missing or not granted (with the `GRANT`), or the settings in `.env` are invalid. Always at start, then at most once a minute per reason | `reason`, `where` (`startup`, `request`, or a path), `client` |
 
 Passwords never appear in any event or log line.
 
 `page_stop` reasons: `stopped` (Mute or Release tapped), `left` (page hidden, tab closed or
 navigated away), `disconnected` (connection dropped), `timeout` (no audio for 5 s, e.g. the
-phone locked or left Wi-Fi), `limit` (live longer than **Max talk**), `error` (something
+phone locked or left Wi-Fi), `limit` (live longer than **Max talk**), `no_access` (321Theater
+no longer lets this person in), `error` (something
 failed), `shutdown` (server stopped). When `audio_s` is well below `duration_s`, or
 `dropped_s` and `gap_s` are more than a fraction of a second, the phone's link was losing
 audio; check the round trip on the page from where it was.
@@ -422,7 +474,8 @@ What's in place:
 - Strict Content-Security-Policy, no framing, `nosniff`, no referrer.
 - With sign-in on: the family's shared sessions (an opaque id in an HttpOnly, SameSite=Lax
   cookie; never a session id the browser made up), permissions re-checked against the
-  database every 5 minutes, sign-ins rate-limited and refused from other sites, and
+  database every 5 minutes (or 321Theater asked, with an answer kept 30 seconds, when
+  `APP_ACCESS_ENFORCE=1`), sign-ins rate-limited and refused from other sites, and
   everything refused (503) if the database can't be reached. `.env` holds the database
   password and is kept at mode 600.
 - Values in log lines are sanitised, so nothing a client sends can forge extra log lines.
@@ -460,9 +513,10 @@ What isn't yet, so plan around it:
 - **More delay than expected** — check the Core's receiver Buffer is at its minimum, use PCM, and check the round trip on the page. `python tests/latency.py` shows the server's share.
 - **The log says "sign-in is OFF"** — set `DATABASE_URL` in `~/Pawblic-Address/.env` and restart.
 - **"Sign-in is not available" (503)** — `journalctl -u pawblic-address -e`: look for `auth_unavailable`. It names the missing `GRANT`, an unreachable database, or a bad `.env` value.
-- **"Your account does not have access to Pawblic Address"** — an administrator turns on **app user** for the account in 321Theater.
+- **"Your account does not have access to Pawblic Address"** — an administrator turns on **App User** for the account in 321Theater and, with `APP_ACCESS_ENFORCE=1`, gives it access under **Settings → Connected Apps**. `access_refused` in the log has the reason.
 - **Record and Go live are greyed out, "view only"** — the account is read-only in 321Theater.
-- **No Settings tab** — only administrators see it.
+- **No Settings tab** — only administrators see it. With `APP_ACCESS_ENFORCE=1` that means **App Admin** in 321Theater; role `admin` alone isn't enough.
+- **Not listed under Connected Apps in 321Theater** — look for `access_not_registered` in the log: 321Theater is older than 3.110.0, or a `GRANT` is missing.
 - **"Muted after N minutes live"** — the **Max talk** limit (Settings → Safety). Go live again, or raise it.
 
 ## Tests
@@ -486,6 +540,8 @@ outlive it.
 ```
 app.py                          Flask routes, announcement uploads, the phone WebSocket (talk floor, talk limit), link latency, security, sign-in routes
 auth.py                         family sign-in: shared sessions in PostgreSQL, permissions, rate limit, startup check
+app_access.py                   who decides: the old rule (observe) or 321Theater's answer (enforce)
+theater_access.py               321Theater's own client for its list of apps (a copy; don't edit it)
 envfile.py                      .env: read it, and add new keys to it on start
 stream.py                       the always-on stream: clock-driven feeder, jitter buffer, announcement queue, ffmpeg restarts
 relay.py                        the ffmpeg process (command, writer queue, stop, watchdog)

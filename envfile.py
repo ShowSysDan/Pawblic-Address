@@ -32,6 +32,11 @@ KNOWN = (
      "Sign-in: uncomment to mark the session cookie Secure (HTTPS only), as the other apps do."),
     ("SESSION_COOKIE_DOMAIN", "# SESSION_COOKIE_DOMAIN=example.lan",
      "Sign-in: uncomment to share the session cookie across hosts under this domain."),
+    ("APP_ACCESS_ENFORCE", "APP_ACCESS_ENFORCE=0",
+     "Sign-in: 1 = 321Theater (Settings, Connected Apps) decides who may use this app and who is "
+     "an administrator. 0 = the old rule decides and the log says who would be refused."),
+    ("APP_URL", "# APP_URL=https://pa.example.lan:7100",
+     "Sign-in: uncomment to show this app's address in 321Theater's list of apps."),
 )
 
 

@@ -3,6 +3,27 @@
 Every change to Pawblic Address gets a new version number here and in `version.py`
 (see CLAUDE.md). Newest first.
 
+## [0.10.0] - 2026-12-28
+
+### Added
+- **321Theater can decide who may use Pawblic Address** (321Theater 3.110.0 or later,
+  Settings → Connected Apps). At start the app puts itself in that list. New `.env` keys,
+  added by themselves: `APP_ACCESS_ENFORCE` and `APP_URL` (optional, the address shown in
+  the list).
+  - `APP_ACCESS_ENFORCE=0`, the default: sign-in works exactly as before, and the log says
+    whom 321Theater would refuse or no longer make an administrator.
+  - `APP_ACCESS_ENFORCE=1`: 321Theater's answer replaces the old rule, at sign-in and on
+    each request, so removed access counts within 30 seconds. Role `admin` alone no longer
+    gives access or admin. Read-only accounts stay read-only. The steps are in the README
+    under Sign-in.
+- Events `access_mode`, `access_would_refuse`, `access_would_lose_admin`, `access_refused`,
+  `access_unavailable`, `access_not_registered`.
+
+### Security
+- With `APP_ACCESS_ENFORCE=1`, a phone that is already connected is muted and disconnected
+  within 30 seconds when its access is removed.
+- With `APP_ACCESS_ENFORCE=1`, no answer from 321Theater's tables is a 503, never a yes.
+
 ## [0.9.0] - 2026-12-08
 
 ### Added
